@@ -1,0 +1,2 @@
+# Games106HomeWorkInWindows
+本人依托本人所在windows平台整理课程Games106的作业实现以及对应的框架整理，由于经历有限无暇进行作业未实现版本整理，见谅
