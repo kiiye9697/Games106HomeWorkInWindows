@@ -7,17 +7,72 @@
 */
 
 #include "VulkanTools.h"
+#include <cstdlib>
 
 #if !(defined(VK_USE_PLATFORM_IOS_MVK) || defined(VK_USE_PLATFORM_MACOS_MVK))
 // iOS & macOS: VulkanExampleBase::getAssetPath() implemented externally to allow access to Objective-C components
+
+// Resolve the project data/ directory at runtime instead of baking an absolute
+// path into the binary via VK_EXAMPLE_DATA_DIR. The lookup order is:
+//   1. VK_EXAMPLE_DATA_DIR env var (override, e.g. for tests)
+//   2. <exe_dir>/../../data   (layout: <root>/build/bin/<config>/<exe>)
+//   3. <exe_dir>/../../../data (layout: <root>/build/bin/<exe> flat)
+//   4. ./../data               (cwd-based fallback, original behaviour)
+// This makes the executables relocatable: no hardcoded CMAKE_SOURCE_DIR.
+#if defined(_WIN32)
+// windows.h is already pulled in via VulkanTools.h on Win32
+static std::string getExeDir()
+{
+	char buf[MAX_PATH];
+	DWORD len = GetModuleFileNameA(nullptr, buf, MAX_PATH);
+	if (len == 0 || len >= MAX_PATH) return "";
+	std::string p(buf);
+	size_t pos = p.find_last_of("\\/");
+	return (pos != std::string::npos) ? p.substr(0, pos) : "";
+}
+static bool dirExists(const std::string& p)
+{
+	if (p.empty()) return false;
+	DWORD attr = GetFileAttributesA(p.c_str());
+	return (attr != INVALID_FILE_ATTRIBUTES) && (attr & FILE_ATTRIBUTE_DIRECTORY);
+}
+#endif
+
 const std::string getAssetPath()
 {
 #if defined(VK_USE_PLATFORM_ANDROID_KHR)
 	return "";
-#elif defined(VK_EXAMPLE_DATA_DIR)
+#else
+	// 1. runtime env var override (takes precedence over the compile-time macro)
+	const char* env = std::getenv("VK_EXAMPLE_DATA_DIR");
+	if (env && env[0]) {
+		std::string s(env);
+		if (s.back() != '/' && s.back() != '\\') s += "/";
+		return s;
+	}
+#if defined(VK_EXAMPLE_DATA_DIR)
+	// 2. install-time baked path (only when RESOURCE_INSTALL_DIR was set)
 	return VK_EXAMPLE_DATA_DIR;
+#elif defined(_WIN32)
+	// 3/4. resolve relative to the executable location (default dev layout)
+	std::string exeDir = getExeDir();
+	if (!exeDir.empty()) {
+		const char* tries[][2] = {
+			{ "\\..\\..\\data\\",   "\\../data/"   },  // build/bin/<config>/exe
+			{ "\\..\\..\\..\\data\\", "\\../../../data/" } // build/bin/exe
+		};
+		for (auto& t : tries) {
+			std::string cand = exeDir + t[0];
+			if (dirExists(cand)) return cand;
+			std::string cand2 = exeDir + t[1];
+			if (dirExists(cand2)) return cand2;
+		}
+	}
+	// 5. cwd fallback
+	return "./../data/";
 #else
 	return "./../data/";
+#endif
 #endif
 }
 #endif

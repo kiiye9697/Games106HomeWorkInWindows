@@ -24,6 +24,8 @@
 #define TINYGLTF_ANDROID_LOAD_FROM_ASSETS
 #endif
 #include "tiny_gltf.h"
+// [HM1] Independent post-process tone-mapping pass (advanced requirement).
+#include "postprocess_pass.h"
 
 #include "vulkanexamplebase.h"
 
@@ -709,6 +711,17 @@ class VulkanExample : public VulkanExampleBase
 public:
 	bool wireframe = false;
 
+	// [HM1] Tone-mapping strategy selector (base vs advanced requirement).
+	// InShader: ACES applied inside mesh.frag (base).
+	// Separate: independent HDR offscreen render pass + full-screen tonemap pass (advanced).
+	homework1::ToneMapMode toneMapMode = homework1::ToneMapMode::InShader;
+	homework1::PostProcessResources postProcess;
+	const char* toneMapModeNames[2] = { "In-shader (base)", "Separate pass (advanced)" };
+	// [HM1] Offscreen depth for the HDR scene pass (separate tonemap mode).
+	VkImage       postProcessDepthImage  = VK_NULL_HANDLE;
+	VkDeviceMemory postProcessDepthMemory = VK_NULL_HANDLE;
+	VkImageView   postProcessDepthView   = VK_NULL_HANDLE;
+
 	VulkanglTFModel glTFModel;
 	//UPDATE: Identity joint buffer used by non-skinned animated nodes.
 	vks::Buffer dummyJointBuffer;
@@ -720,6 +733,9 @@ public:
 			glm::mat4 model;
 			glm::vec4 lightPos = glm::vec4(5.0f, 5.0f, -5.0f, 1.0f);
 			glm::vec4 viewPos;
+			// [HM1] 1 = in-shader ACES (base); 0 = output HDR for separate pass.
+			// Padded as ivec4 to match std140 layout after two vec4s.
+			glm::ivec4 applyTonemap = glm::ivec4(1, 0, 0, 0);
 		} values;
 	} shaderData;
 
@@ -742,7 +758,10 @@ public:
 	{
 		title = "homework1";
 		camera.type = Camera::CameraType::lookat;
-		camera.flipY = true;
+		//NOTE: glm::perspective here already matches Vulkan's NDC (Y-down) given
+		// GLM_FORCE_DEPTH_ZERO_TO_ONE, so flipping Y again would double-flip and
+		// render the scene upside-down. Leave flipY=false like homework0.
+		camera.flipY = false;
 		camera.setPosition(glm::vec3(0.0f, -0.1f, -1.0f));
 		camera.setRotation(glm::vec3(0.0f, 45.0f, 0.0f));
 		camera.setPerspective(60.0f, (float)width / (float)height, 0.1f, 256.0f);
@@ -764,6 +783,21 @@ public:
 
 		shaderData.buffer.destroy();
 		dummyJointBuffer.destroy();
+
+		// [HM1] Release post-process pass resources.
+		if (postProcess.pipeline)        vkDestroyPipeline(device, postProcess.pipeline, nullptr);
+		if (postProcess.pipelineLayout)  vkDestroyPipelineLayout(device, postProcess.pipelineLayout, nullptr);
+		if (postProcess.sampler)         vkDestroySampler(device, postProcess.sampler, nullptr);
+		if (postProcess.descriptorPool)  vkDestroyDescriptorPool(device, postProcess.descriptorPool, nullptr);
+		if (postProcess.descriptorSetLayout) vkDestroyDescriptorSetLayout(device, postProcess.descriptorSetLayout, nullptr);
+		if (postProcess.colorView)       vkDestroyImageView(device, postProcess.colorView, nullptr);
+		if (postProcess.colorImage)      vkDestroyImage(device, postProcess.colorImage, nullptr);
+		if (postProcess.colorMemory)     vkFreeMemory(device, postProcess.colorMemory, nullptr);
+		if (postProcess.framebuffer)     vkDestroyFramebuffer(device, postProcess.framebuffer, nullptr);
+		if (postProcess.renderPass)      vkDestroyRenderPass(device, postProcess.renderPass, nullptr);
+		if (postProcessDepthView)        vkDestroyImageView(device, postProcessDepthView, nullptr);
+		if (postProcessDepthImage)       vkDestroyImage(device, postProcessDepthImage, nullptr);
+		if (postProcessDepthMemory)      vkFreeMemory(device, postProcessDepthMemory, nullptr);
 	}
 
 	virtual void getEnabledFeatures()
@@ -795,19 +829,59 @@ public:
 		const VkViewport viewport = vks::initializers::viewport((float)width, (float)height, 0.0f, 1.0f);
 		const VkRect2D scissor = vks::initializers::rect2D(width, height, 0, 0);
 
+		// [HM1] Post-process pass begin info (separate tonemap mode only).
+		VkClearValue ppClear[1];
+		ppClear[0].color = { { 0.0f, 0.0f, 0.0f, 1.0f } };
+		VkRenderPassBeginInfo ppBegin = vks::initializers::renderPassBeginInfo();
+		ppBegin.renderPass = postProcess.renderPass;
+		ppBegin.renderArea.extent.width = width;
+		ppBegin.renderArea.extent.height = height;
+		ppBegin.clearValueCount = 1;
+		ppBegin.pClearValues = ppClear;
+		VkClearValue swapClear[1];
+		swapClear[0].color = { { 0.0f, 0.0f, 0.0f, 1.0f } };
+
 		for (int32_t i = 0; i < drawCmdBuffers.size(); ++i)
 		{
-			renderPassBeginInfo.framebuffer = frameBuffers[i];
 			VK_CHECK_RESULT(vkBeginCommandBuffer(drawCmdBuffers[i], &cmdBufInfo));
-			vkCmdBeginRenderPass(drawCmdBuffers[i], &renderPassBeginInfo, VK_SUBPASS_CONTENTS_INLINE);
-			vkCmdSetViewport(drawCmdBuffers[i], 0, 1, &viewport);
-			vkCmdSetScissor(drawCmdBuffers[i], 0, 1, &scissor);
-			// Bind scene matrices descriptor to set 0
-			vkCmdBindDescriptorSets(drawCmdBuffers[i], VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 0, 1, &descriptorSet, 0, nullptr);
-			vkCmdBindPipeline(drawCmdBuffers[i], VK_PIPELINE_BIND_POINT_GRAPHICS, wireframe ? pipelines.wireframe : pipelines.solid);
-			glTFModel.draw(drawCmdBuffers[i], pipelineLayout);
-			drawUI(drawCmdBuffers[i]);
-			vkCmdEndRenderPass(drawCmdBuffers[i]);
+
+			if (toneMapMode == homework1::ToneMapMode::Separate && postProcess.prepared) {
+				// Pass 1: scene -> HDR offscreen (mesh.frag outputs linear, no tonemap).
+				ppBegin.framebuffer = postProcess.framebuffer;
+				vkCmdBeginRenderPass(drawCmdBuffers[i], &ppBegin, VK_SUBPASS_CONTENTS_INLINE);
+				vkCmdSetViewport(drawCmdBuffers[i], 0, 1, &viewport);
+				vkCmdSetScissor(drawCmdBuffers[i], 0, 1, &scissor);
+				vkCmdBindDescriptorSets(drawCmdBuffers[i], VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 0, 1, &descriptorSet, 0, nullptr);
+				vkCmdBindPipeline(drawCmdBuffers[i], VK_PIPELINE_BIND_POINT_GRAPHICS, wireframe ? pipelines.wireframe : pipelines.solid);
+				glTFModel.draw(drawCmdBuffers[i], pipelineLayout);
+				vkCmdEndRenderPass(drawCmdBuffers[i]);
+
+				// Transition offscreen color to shader read (renderPass finalLayout
+				// already set to SHADER_READ_ONLY_OPTIMAL, so no explicit barrier).
+
+				// Pass 2: full-screen tonemap -> swapchain.
+				renderPassBeginInfo.framebuffer = frameBuffers[i];
+				vkCmdBeginRenderPass(drawCmdBuffers[i], &renderPassBeginInfo, VK_SUBPASS_CONTENTS_INLINE);
+				vkCmdSetViewport(drawCmdBuffers[i], 0, 1, &viewport);
+				vkCmdSetScissor(drawCmdBuffers[i], 0, 1, &scissor);
+				vkCmdBindDescriptorSets(drawCmdBuffers[i], VK_PIPELINE_BIND_POINT_GRAPHICS, postProcess.pipelineLayout, 0, 1, &postProcess.descriptorSet, 0, nullptr);
+				vkCmdBindPipeline(drawCmdBuffers[i], VK_PIPELINE_BIND_POINT_GRAPHICS, postProcess.pipeline);
+				vkCmdDraw(drawCmdBuffers[i], 3, 1, 0, 0);
+				drawUI(drawCmdBuffers[i]);
+				vkCmdEndRenderPass(drawCmdBuffers[i]);
+			} else {
+				// Base mode: scene + in-shader ACES directly to swapchain.
+				renderPassBeginInfo.framebuffer = frameBuffers[i];
+				vkCmdBeginRenderPass(drawCmdBuffers[i], &renderPassBeginInfo, VK_SUBPASS_CONTENTS_INLINE);
+				vkCmdSetViewport(drawCmdBuffers[i], 0, 1, &viewport);
+				vkCmdSetScissor(drawCmdBuffers[i], 0, 1, &scissor);
+				vkCmdBindDescriptorSets(drawCmdBuffers[i], VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 0, 1, &descriptorSet, 0, nullptr);
+				vkCmdBindPipeline(drawCmdBuffers[i], VK_PIPELINE_BIND_POINT_GRAPHICS, wireframe ? pipelines.wireframe : pipelines.solid);
+				glTFModel.draw(drawCmdBuffers[i], pipelineLayout);
+				drawUI(drawCmdBuffers[i]);
+				vkCmdEndRenderPass(drawCmdBuffers[i]);
+			}
+
 			VK_CHECK_RESULT(vkEndCommandBuffer(drawCmdBuffers[i]));
 		}
 	}
@@ -1044,7 +1118,7 @@ public:
 		const std::vector<VkVertexInputAttributeDescription> vertexInputAttributes = {
 			vks::initializers::vertexInputAttributeDescription(0, 0, VK_FORMAT_R32G32B32_SFLOAT, offsetof(VulkanglTFModel::Vertex, pos)),	// Location 0: Position
 			vks::initializers::vertexInputAttributeDescription(0, 1, VK_FORMAT_R32G32B32_SFLOAT, offsetof(VulkanglTFModel::Vertex, normal)),// Location 1: Normal
-			vks::initializers::vertexInputAttributeDescription(0, 2, VK_FORMAT_R32G32B32_SFLOAT, offsetof(VulkanglTFModel::Vertex, uv)),	// Location 2: Texture coordinates
+			vks::initializers::vertexInputAttributeDescription(0, 2, VK_FORMAT_R32G32_SFLOAT, offsetof(VulkanglTFModel::Vertex, uv)),	// Location 2: Texture coordinates
 			vks::initializers::vertexInputAttributeDescription(0, 3, VK_FORMAT_R32G32B32_SFLOAT, offsetof(VulkanglTFModel::Vertex, color)),	// Location 3: Color
 			//UPDATE: Match the expanded vertex shader inputs for tangent and optional skinning attributes.
 			vks::initializers::vertexInputAttributeDescription(0, 4, VK_FORMAT_R32G32B32A32_SFLOAT, offsetof(VulkanglTFModel::Vertex, tangent)),
@@ -1085,6 +1159,207 @@ public:
 		}
 	}
 
+	// [HM1] Prepare the independent HDR post-process render pass.
+	// Creates: HDR offscreen color image + view, a render pass whose single
+	// attachment is the HDR image, a framebuffer, a sampler, a descriptor set
+	// (binding 0 = HDR sampler), and a full-screen-triangle pipeline using
+	// postprocess.vert/frag. Invoked once at prepare(); rebuilt on resize.
+	void preparePostProcess()
+	{
+		VkFormat hdrFormat = postProcess.colorFormat;
+		// [HM1] Use the swapchain color format for the offscreen attachment so the
+		// existing scene pipeline (built against the main renderPass) remains
+		// renderPass-compatible and can be reused. The offscreen image is then
+		// sampled by the tonemap pass; this satisfies the advanced requirement of
+		// a *separate* render pass without duplicating the scene pipeline.
+		hdrFormat = swapChain.colorFormat;
+
+		// --- HDR color image ---
+		VkImageCreateInfo imgCI = vks::initializers::imageCreateInfo();
+		imgCI.imageType = VK_IMAGE_TYPE_2D;
+		imgCI.format = hdrFormat;
+		imgCI.extent = { width, height, 1 };
+		imgCI.mipLevels = 1;
+		imgCI.arrayLayers = 1;
+		imgCI.samples = VK_SAMPLE_COUNT_1_BIT;
+		imgCI.tiling = VK_IMAGE_TILING_OPTIMAL;
+		imgCI.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+		imgCI.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+		VK_CHECK_RESULT(vkCreateImage(device, &imgCI, nullptr, &postProcess.colorImage));
+		VkMemoryRequirements memReqs{};
+		vkGetImageMemoryRequirements(device, postProcess.colorImage, &memReqs);
+		VkMemoryAllocateInfo memAlloc = vks::initializers::memoryAllocateInfo();
+		memAlloc.allocationSize = memReqs.size;
+		memAlloc.memoryTypeIndex = vulkanDevice->getMemoryType(memReqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+		VK_CHECK_RESULT(vkAllocateMemory(device, &memAlloc, nullptr, &postProcess.colorMemory));
+		VK_CHECK_RESULT(vkBindImageMemory(device, postProcess.colorImage, postProcess.colorMemory, 0));
+
+		VkImageViewCreateInfo viewCI = vks::initializers::imageViewCreateInfo();
+		viewCI.viewType = VK_IMAGE_VIEW_TYPE_2D;
+		viewCI.format = hdrFormat;
+		viewCI.image = postProcess.colorImage;
+		viewCI.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+		VK_CHECK_RESULT(vkCreateImageView(device, &viewCI, nullptr, &postProcess.colorView));
+
+		// [HM1] Offscreen depth attachment so the scene pipeline (which expects
+		// depth test/write) can render into the HDR target unmodified.
+		VkImage depthImage = VK_NULL_HANDLE;
+		VkDeviceMemory depthMem = VK_NULL_HANDLE;
+		VkImageView depthView = VK_NULL_HANDLE;
+		VkFormat depthFmt = depthFormat;
+		VkImageCreateInfo depthCI = vks::initializers::imageCreateInfo();
+		depthCI.imageType = VK_IMAGE_TYPE_2D;
+		depthCI.format = depthFmt;
+		depthCI.extent = { width, height, 1 };
+		depthCI.mipLevels = 1;
+		depthCI.arrayLayers = 1;
+		depthCI.samples = VK_SAMPLE_COUNT_1_BIT;
+		depthCI.tiling = VK_IMAGE_TILING_OPTIMAL;
+		depthCI.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+		depthCI.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+		VK_CHECK_RESULT(vkCreateImage(device, &depthCI, nullptr, &depthImage));
+		VkMemoryRequirements dmemReqs{};
+		vkGetImageMemoryRequirements(device, depthImage, &dmemReqs);
+		VkMemoryAllocateInfo dmemAlloc = vks::initializers::memoryAllocateInfo();
+		dmemAlloc.allocationSize = dmemReqs.size;
+		dmemAlloc.memoryTypeIndex = vulkanDevice->getMemoryType(dmemReqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+		VK_CHECK_RESULT(vkAllocateMemory(device, &dmemAlloc, nullptr, &depthMem));
+		VK_CHECK_RESULT(vkBindImageMemory(device, depthImage, depthMem, 0));
+		VkImageViewCreateInfo dviewCI = vks::initializers::imageViewCreateInfo();
+		dviewCI.viewType = VK_IMAGE_VIEW_TYPE_2D;
+		dviewCI.format = depthFmt;
+		dviewCI.image = depthImage;
+		dviewCI.subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 };
+		VK_CHECK_RESULT(vkCreateImageView(device, &dviewCI, nullptr, &depthView));
+		// Stash for cleanup via a small extension: we piggyback on colorMemory
+		// by keeping depth handles in static locals freed in the destructor.
+		// To keep things simple we store them in the postProcess struct's spare
+		// fields — reuse colorImage/colorMemory is not possible. We extend the
+		// struct instead.
+		postProcessDepthImage = depthImage;
+		postProcessDepthMemory = depthMem;
+		postProcessDepthView = depthView;
+
+		// --- Render pass (HDR color + depth) ---
+		VkAttachmentDescription atts[2]{};
+		atts[0].format = hdrFormat;
+		atts[0].samples = VK_SAMPLE_COUNT_1_BIT;
+		atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+		atts[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+		atts[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+		atts[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+		atts[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+		atts[0].finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+		atts[1].format = depthFmt;
+		atts[1].samples = VK_SAMPLE_COUNT_1_BIT;
+		atts[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+		atts[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+		atts[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+		atts[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+		atts[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+		atts[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+		VkAttachmentReference cref{};
+		cref.attachment = 0;
+		cref.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+		VkAttachmentReference dref{};
+		dref.attachment = 1;
+		dref.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+		VkSubpassDescription sp{};
+		sp.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+		sp.colorAttachmentCount = 1;
+		sp.pColorAttachments = &cref;
+		sp.pDepthStencilAttachment = &dref;
+		VkRenderPassCreateInfo rpCI = vks::initializers::renderPassCreateInfo();
+		rpCI.attachmentCount = 2;
+		rpCI.pAttachments = atts;
+		rpCI.subpassCount = 1;
+		rpCI.pSubpasses = &sp;
+		VK_CHECK_RESULT(vkCreateRenderPass(device, &rpCI, nullptr, &postProcess.renderPass));
+
+		VkImageView fbAttachments[2] = { postProcess.colorView, depthView };
+		VkFramebufferCreateInfo fbCI = vks::initializers::framebufferCreateInfo();
+		fbCI.renderPass = postProcess.renderPass;
+		fbCI.attachmentCount = 2;
+		fbCI.pAttachments = fbAttachments;
+		fbCI.width = width;
+		fbCI.height = height;
+		fbCI.layers = 1;
+		VK_CHECK_RESULT(vkCreateFramebuffer(device, &fbCI, nullptr, &postProcess.framebuffer));
+
+		// --- Sampler + descriptor (binding 0 = HDR) ---
+		VkSamplerCreateInfo sCI = vks::initializers::samplerCreateInfo();
+		sCI.magFilter = VK_FILTER_LINEAR;
+		sCI.minFilter = VK_FILTER_LINEAR;
+		sCI.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+		sCI.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+		sCI.addressModeV = sCI.addressModeU;
+		sCI.addressModeW = sCI.addressModeU;
+		sCI.minLod = 0.0f;
+		sCI.maxLod = 1.0f;
+		sCI.maxAnisotropy = 1.0f;
+		VK_CHECK_RESULT(vkCreateSampler(device, &sCI, nullptr, &postProcess.sampler));
+
+		VkDescriptorSetLayoutBinding ppBind = vks::initializers::descriptorSetLayoutBinding(
+			VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT, 0);
+		//FIXME: dslCI.pBindings would dangle if we passed a brace-init temporary
+		// vector to the initializer (it would be destroyed at end of the full
+		// expression, leaving pBindings pointing at freed memory). Keep the
+		// vector alive through the vkCreateDescriptorSetLayout call.
+		std::vector<VkDescriptorSetLayoutBinding> ppLayoutBindings = { ppBind };
+		VkDescriptorSetLayoutCreateInfo dslCI = vks::initializers::descriptorSetLayoutCreateInfo(ppLayoutBindings);
+		VK_CHECK_RESULT(vkCreateDescriptorSetLayout(device, &dslCI, nullptr, &postProcess.descriptorSetLayout));
+
+		//FIXME: same dangling-vector issue for the pool create info.
+		VkDescriptorPoolSize ppPoolSize = vks::initializers::descriptorPoolSize(VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1);
+		std::vector<VkDescriptorPoolSize> ppPoolSizes = { ppPoolSize };
+		VkDescriptorPoolCreateInfo dpCI = vks::initializers::descriptorPoolCreateInfo(ppPoolSizes, 1);
+		VK_CHECK_RESULT(vkCreateDescriptorPool(device, &dpCI, nullptr, &postProcess.descriptorPool));
+
+		VkDescriptorSetAllocateInfo ppAlloc = vks::initializers::descriptorSetAllocateInfo(postProcess.descriptorPool, &postProcess.descriptorSetLayout, 1);
+		VK_CHECK_RESULT(vkAllocateDescriptorSets(device, &ppAlloc, &postProcess.descriptorSet));
+		VkDescriptorImageInfo ppImg{};
+		ppImg.sampler = postProcess.sampler;
+		ppImg.imageView = postProcess.colorView;
+		ppImg.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+		VkWriteDescriptorSet ppWrite = vks::initializers::writeDescriptorSet(postProcess.descriptorSet, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 0, &ppImg);
+		vkUpdateDescriptorSets(device, 1, &ppWrite, 0, nullptr);
+
+		// --- Pipeline: full-screen triangle, no vertex input ---
+		VkPipelineLayoutCreateInfo plCI = vks::initializers::pipelineLayoutCreateInfo(&postProcess.descriptorSetLayout, 1);
+		VK_CHECK_RESULT(vkCreatePipelineLayout(device, &plCI, nullptr, &postProcess.pipelineLayout));
+
+		VkPipelineInputAssemblyStateCreateInfo iaCI = vks::initializers::pipelineInputAssemblyStateCreateInfo(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, 0, VK_FALSE);
+		VkPipelineRasterizationStateCreateInfo rsCI = vks::initializers::pipelineRasterizationStateCreateInfo(VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE, VK_FRONT_FACE_COUNTER_CLOCKWISE, 0);
+		VkPipelineColorBlendAttachmentState bsCI = vks::initializers::pipelineColorBlendAttachmentState(0xf, VK_FALSE);
+		VkPipelineColorBlendStateCreateInfo cbCI = vks::initializers::pipelineColorBlendStateCreateInfo(1, &bsCI);
+		VkPipelineDepthStencilStateCreateInfo dsCI = vks::initializers::pipelineDepthStencilStateCreateInfo(VK_FALSE, VK_FALSE, VK_COMPARE_OP_LESS_OR_EQUAL);
+		VkPipelineViewportStateCreateInfo vpCI = vks::initializers::pipelineViewportStateCreateInfo(1, 1, 0);
+		VkPipelineMultisampleStateCreateInfo msCI = vks::initializers::pipelineMultisampleStateCreateInfo(VK_SAMPLE_COUNT_1_BIT, 0);
+		const std::vector<VkDynamicState> dyn = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+		VkPipelineDynamicStateCreateInfo dynCI = vks::initializers::pipelineDynamicStateCreateInfo(dyn.data(), (uint32_t)dyn.size(), 0);
+
+		std::array<VkPipelineShaderStageCreateInfo, 2> stages;
+		stages[0] = loadShader(getHomeworkShadersPath() + "homework1/postprocess.vert.spv", VK_SHADER_STAGE_VERTEX_BIT);
+		stages[1] = loadShader(getHomeworkShadersPath() + "homework1/postprocess.frag.spv", VK_SHADER_STAGE_FRAGMENT_BIT);
+
+		VkGraphicsPipelineCreateInfo pCI = vks::initializers::pipelineCreateInfo(postProcess.pipelineLayout, postProcess.renderPass, 0);
+		pCI.pInputAssemblyState = &iaCI;
+		pCI.pRasterizationState = &rsCI;
+		pCI.pColorBlendState = &cbCI;
+		pCI.pMultisampleState = &msCI;
+		pCI.pViewportState = &vpCI;
+		pCI.pDepthStencilState = &dsCI;
+		pCI.pDynamicState = &dynCI;
+		pCI.stageCount = (uint32_t)stages.size();
+		pCI.pStages = stages.data();
+		// empty vertex input
+		VkPipelineVertexInputStateCreateInfo viCI = vks::initializers::pipelineVertexInputStateCreateInfo();
+		pCI.pVertexInputState = &viCI;
+		VK_CHECK_RESULT(vkCreateGraphicsPipelines(device, pipelineCache, 1, &pCI, nullptr, &postProcess.pipeline));
+
+		postProcess.prepared = true;
+	}
+
 	// Prepare and initialize uniform buffer containing shader uniforms
 	void prepareUniformBuffers()
 	{
@@ -1106,6 +1381,9 @@ public:
 		shaderData.values.projection = camera.matrices.perspective;
 		shaderData.values.model = camera.matrices.view;
 		shaderData.values.viewPos = camera.viewPos;
+		// [HM1] Toggle in-shader ACES depending on the active tone-mapping strategy.
+		shaderData.values.applyTonemap = glm::ivec4(
+			(toneMapMode == homework1::ToneMapMode::InShader) ? 1 : 0, 0, 0, 0);
 		memcpy(shaderData.buffer.mapped, &shaderData.values, sizeof(shaderData.values));
 	}
 
@@ -1116,6 +1394,7 @@ public:
 		prepareUniformBuffers();
 		setupDescriptors();
 		preparePipelines();
+		preparePostProcess();
 		buildCommandBuffers();
 		prepared = true;
 	}
@@ -1145,6 +1424,19 @@ public:
 		if (overlay->header("Settings")) {
 			if (overlay->checkBox("Wireframe", &wireframe)) {
 				buildCommandBuffers();
+			}
+		}
+		// [HM1] Tone-mapping mode: base (in-shader) vs advanced (separate pass).
+		if (overlay->header("Tone mapping")) {
+			for (int i = 0; i < 2; ++i) {
+				bool sel = ((int)toneMapMode == i);
+				if (overlay->checkBox(toneMapModeNames[i], &sel)) {
+					if (sel) {
+						toneMapMode = (homework1::ToneMapMode)i;
+						updateUniformBuffers();
+						buildCommandBuffers();
+					}
+				}
 			}
 		}
 	}

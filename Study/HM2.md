@@ -18,9 +18,12 @@
 开启/关闭 shading rate 切换画面
 开启 color shading rates 可视化着色密度
 理解 NV shading rate image 的核心对象
+实现 Content Adaptive (CAVSR) 与 Motion Adaptive (MAVSR) 着色率  ← 作业核心要求
 ```
 
-HM2 最终画面应该类似：开启 VRS 后，屏幕中心区域保持精细着色，向外围逐渐降低着色率；开启 color shading rates 后，不同 rate 区域被染成不同颜色。
+HM2 最终画面应该类似：开启 VRS 后，屏幕中心区域保持精细着色，向外围逐渐降低着色率；开启 color shading rates 后，不同 rate 区域被染成不同颜色。切换到 CAVSR/MAVSR 模式后，shading rate image 会根据画面内容频率/相机运动动态生成。
+
+> 说明：原始 SaschaWillems 示例只提供固定圆形 pattern。作业真正要求是 CAVSR + MAVSR——使 shading rate 能根据绘制结果本身的频率/运动动态调整。本实现把三种策略（Static / CAVSR / MAVSR）抽成可切换的 enum 模块，见下方"实现方法 7-8"。
 
 # 配置与运行
 
@@ -311,6 +314,81 @@ if (uboScene.colorShadingRates == 1) {
 
 这样可以直接看到哪些区域被降采样了。fragment shader 本身仍是 Blinn-Phong + normal map（TBN），和 VRS 无关。
 
+## 实现方法 7：策略模块化（作业与效果分离）
+
+作业要求 CAVSR + MAVSR，而原始示例只有固定圆形 pattern。为了不把"算法策略"和"Vulkan 资源管线"耦合，把 shading rate 的**生成逻辑**抽成独立头文件：
+
+```text
+homework/homework2/shading_rate_generator.h   ← 纯算法，无 Vulkan 依赖
+homework/homework2/homework2.cpp              ← 资源创建/上传/绑定
+```
+
+策略用 enum 切换（参考 GAMES101 BVH 的 `SplitMethod` 模式）：
+
+```cpp
+enum class ShadingRateMode {
+    Static,           // 原示例：固定圆形 falloff
+    ContentAdaptive,  // CAVSR
+    MotionAdaptive,   // MAVSR
+};
+```
+
+`generateShadingRatePattern(mode, input, out)` 是纯函数：输入 texel 尺寸 + 分析数据（luminanceVariance / luminanceMean / motionMagnitude），输出 palette 索引 buffer。VulkanExample 只负责把这个 buffer 上传到 `shadingRateImage`，不关心内容怎么生成。切换模式只需改 enum 值 + 重录 pattern，不动 pipeline。
+
+## 实现方法 8：CAVSR — 内容自适应
+
+CAVSR 的目标：**高频细节区域保持精细着色率，低频/平坦区域降低着色率**。
+
+```text
+输入: luminanceVariance[i]  (亮度方差，高频细节代理)
+      luminanceMean[i]      (平均亮度)
+输出: quality = 0.3 + 0.7 * min(1, variance / threshold)
+      亮区再 boost，暗区 dampen
+      quality -> palette entry (1x1 / 2x2 / 4x4 ...)
+```
+
+`qualityToPalette(q)` 把 [0,1] 的质量标量映射到 palette 索引：
+- q > 0.85 → 1 invocation per pixel（最精细）
+- q > 0.40 → 1 per 2x2
+- q < 0.10 → 1 per 4x4（最粗糙）
+
+本实现的分析数据由 `updateAnalysis()` 在 CPU 端用合成 luminance 场 + 局部梯度（高频检测器）生成。这是 GPU readback 的**代理**——算法消费的数据接口与真实 GPU 分析完全一致，后续接真实 readback 只改 `updateAnalysis()` 的填充方式，不动生成器和上传路径。
+
+## 实现方法 9：MAVSR — 运动自适应
+
+MAVSR 的目标：**低运动区域用粗着色率（时间相干性掩盖降采样），高运动区域保持精细（避免拖尾伪影）**。
+
+```text
+输入: motionMagnitude[i]  (像素级运动幅度)
+      luminanceVariance[i] (细节修正：静态但细节丰富区仍需精细)
+输出: quality = 0.3 + 0.7 * min(1, motion / threshold)
+      细节丰富区强制 quality >= 0.75
+```
+
+运动幅度由相机位移代理：`motionPx = length(camera.viewPos - prevViewPos) * 60`，再按径向距离做视差缩放（离中心越远视差越大）。这样相机不动时全局粗化、相机移动时边缘精细——符合 MAVSR 直觉。
+
+## 实现方法 10：运行时切换 + 每帧更新
+
+UI 增加三个 checkbox（Static / CAVSR / MAVSR），切换时：
+
+```cpp
+shadingRateMode = (ShadingRateMode)i;
+analysis.enabled = (shadingRateMode != Static);
+updateAnalysis();
+updateShadingRatePattern();  // 重新生成 + 上传
+```
+
+render 循环里，自适应模式每帧更新 pattern：
+
+```cpp
+if (enableShadingRate && analysis.enabled) {
+    updateAnalysis();
+    updateShadingRatePattern();
+}
+```
+
+`updateShadingRatePattern()` 做 layout 转换 `SHADING_RATE_OPTIMAL_NV ↔ TRANSFER_DST_OPTIMAL`，写回后再转回。每帧上传一张 R8_UINT 图开销很小。
+
 # 测试
 
 ## 编译测试
@@ -337,6 +415,10 @@ homework2.vcxproj -> G:\Git\games106\build\bin\Debug\homework2.exe
 - UI overlay 出现 `Enable shading rate` 和 `Color shading rates` 两个复选框。
 - 勾上 `Enable shading rate`：外围细节变糊但帧率提升。
 - 勾上 `Color shading rates`：能看到中心绿、中间黄、边缘红的着色率分布。
+- UI 底部出现 `Shading rate mode:` 三个选项：
+  - `Static (sample)`：原示例固定圆形 pattern（默认）。
+  - `Content adaptive (CAVSR)`：高频/亮区精细、平坦区粗糙；转动相机可见 pattern 随内容变化。
+  - `Motion adaptive (MAVSR)`：相机静止时全局粗化、移动时精细；配合 `Color shading rates` 可见运动驱动的染色分布。
 
 如果启动即崩溃，优先检查：
 

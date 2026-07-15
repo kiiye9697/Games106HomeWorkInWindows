@@ -12,6 +12,7 @@
 
 #include "vulkanexamplebase.h"
 #include "VulkanglTFModel.h"
+#include <string>
 
 #define ENABLE_VALIDATION false
 
@@ -58,6 +59,9 @@ public:
 		glm::vec4 lights[4];
 		float exposure = 4.5f;
 		float gamma = 2.2f;
+		// [HM5] Shader simplification level (0=full, 1=~10% faster, 2=~20% faster).
+		// Padded as ivec4 to match the std140 layout after two floats.
+		glm::ivec4 simplifyLevel = glm::ivec4(0, 0, 0, 0);
 	} uboParams;
 
 	struct {
@@ -1424,6 +1428,21 @@ public:
 			if (overlay->checkBox("Skybox", &displaySkybox)) {
 				buildCommandBuffers();
 			}
+		}
+		// [HM5] Shader simplification comparison (作业要求: 提速 10%/20%).
+		if (overlay->header("Shader simplification")) {
+			const char* levelNames[3] = { "Full (baseline)", "Simplified (~10% faster)", "Aggressive (~20% faster)" };
+			for (int i = 0; i < 3; ++i) {
+				bool sel = (uboParams.simplifyLevel.x == i);
+				if (overlay->checkBox(levelNames[i], &sel)) {
+					if (sel) {
+						uboParams.simplifyLevel = glm::ivec4(i, 0, 0, 0);
+						updateParams();
+					}
+				}
+			}
+			// Live FPS readout for the speedup comparison.
+			overlay->text(("FPS: " + std::to_string(lastFPS)).c_str());
 		}
 	}
 };

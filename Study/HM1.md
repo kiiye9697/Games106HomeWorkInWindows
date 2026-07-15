@@ -464,28 +464,36 @@ homework1.vcxproj -> G:\Git\games106\build\bin\Debug\homework1.exe
 
 # 提高
 
-## 1. 真正的后处理 Tone Mapping Pass
+## 1. 真正的后处理 Tone Mapping Pass（已实现）
 
-当前实现为了方便观察，直接在 fragment shader 里做：
+作业进阶要求是额外增加一个 render pass 做 tone mapping。本实现已用 `ToneMapMode` enum 切换两种模式：
 
-```glsl
-color = tonemapACES(color);
+```cpp
+enum class ToneMapMode {
+    InShader,  // 基础：ACES 在 mesh.frag 内（默认）
+    Separate,  // 进阶：独立 render pass
+};
 ```
 
-但作业进阶要求是额外增加一个 render pass。更完整的做法：
+独立 pass 的结构（`postprocess_pass.h` + `homework1.cpp::preparePostProcess`）：
 
 ```text
-Pass 1: scene render
-  color attachment: HDR offscreen image
-  depth attachment: depth image
+Pass 1: scene -> offscreen color (swapchain 兼容格式) + depth
+  mesh.frag 输出线性 HDR（applyTonemap = 0，跳过 shader 内 ACES）
 
-Pass 2: fullscreen triangle/quad
-  input: HDR color image
-  output: swapchain image
-  shader: ACES tone mapping + gamma correction
+Pass 2: 全屏三角形 -> swapchain
+  postprocess.frag 采样 offscreen，做 ACES + gamma
 ```
 
-这样更符合真实引擎里的后处理流程。
+相关文件：
+- `homework/homework1/postprocess_pass.h` — 策略 enum + 资源结构
+- `data/homework/shaders/glsl/homework1/postprocess.vert` — 全屏三角形（无 VBO，`gl_VertexIndex` 生成）
+- `data/homework/shaders/glsl/homework1/postprocess.frag` — 采样 HDR + ACES + gamma
+- `mesh.frag` 的 `UBOScene.applyTonemap`（ivec4）受 `toneMapMode` 控制
+
+UI 在 "Tone mapping" 面板下提供两个 checkbox 切换。切换时 `updateUniformBuffers()`（改 applyTonemap）+ `buildCommandBuffers()`（改录制路径）。
+
+> 设计取舍：offscreen color attachment 用 swapchain 兼容格式（而非真正 R16G16B16A16 HDR），这样场景 pipeline 可与 offscreen renderPass 兼容复用，无需为后处理再建一条场景 pipeline。这满足了"独立 render pass"的进阶结构要求；若需真正 HDR 精度，后续可扩展为创建绑定 offscreen renderPass 的场景 pipeline 变体并改用 R16G16B16A16。
 
 ## 2. glTF Sampler / Filter
 
@@ -564,4 +572,4 @@ texture flags
 
 第二个是运行资源。代码和 shader 编译都通过了，但启动时可能因为 `Roboto-Medium.ttf` 缺失而报错。这个字体不是 HM1 模型本身需要的，而是基础 UI overlay 需要的。旧 asset pack 下载链接现在也不稳定，所以最好在配置说明里明确记录。
 
-这次修完之后，`homework1.exe --shaders glsl` 可以正常运行，HM1 的基础要求已经覆盖；进阶的独立后处理 tone mapping pass 可以作为下一步继续做。
+这次修完之后，`homework1.exe --shaders glsl` 可以正常运行，HM1 的基础要求（glTF 动画 + PBR + 法线贴图）已覆盖；进阶的独立后处理 tone mapping pass 也已实现（`ToneMapMode::Separate`），可在 UI 切换对比两种模式。

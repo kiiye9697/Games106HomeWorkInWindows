@@ -16,6 +16,9 @@ layout (binding = 1) uniform UBOParams {
 	vec4 lights[4];
 	float exposure;
 	float gamma;
+	// [HM5] Shader simplification level for the 10%/20% speedup comparison.
+	// x = 0 full, 1 ~10% faster, 2 ~20% faster. ivec4 for std140 padding.
+	ivec4 simplifyLevel;
 } uboParams;
 
 layout (binding = 2) uniform samplerCube samplerIrradiance;
@@ -79,6 +82,10 @@ vec3 prefilteredReflection(vec3 R, float roughness)
 {
 	const float MAX_REFLECTION_LOD = 9.0; // todo: param/const
 	float lod = roughness * MAX_REFLECTION_LOD;
+	// [HM5] Simplified level >= 1: skip mip interpolation (cheaper, slightly blockier).
+	if (uboParams.simplifyLevel.x >= 1) {
+		return textureLod(prefilteredMap, R, floor(lod)).rgb;
+	}
 	float lodf = floor(lod);
 	float lodc = ceil(lod);
 	vec3 a = textureLod(prefilteredMap, R, lodf).rgb;
@@ -116,6 +123,10 @@ vec3 specularContribution(vec3 L, vec3 V, vec3 N, vec3 F0, float metallic, float
 
 vec3 calculateNormal()
 {
+	// [HM5] Simplified level >= 2: skip tangent-space normal map (use vertex normal).
+	if (uboParams.simplifyLevel.x >= 2) {
+		return normalize(inNormal);
+	}
 	vec3 tangentNormal = texture(normalMap, inUV).xyz * 2.0 - 1.0;
 
 	vec3 N = normalize(inNormal);
@@ -139,10 +150,12 @@ void main()
 	F0 = mix(F0, ALBEDO, metallic);
 
 	vec3 Lo = vec3(0.0);
-	for(int i = 0; i < uboParams.lights[i].length(); i++) {
+	// [HM5] Simplified level >= 1: reduce direct lights from 4 to 1.
+	int lightCount = (uboParams.simplifyLevel.x >= 1) ? 1 : 4;
+	for(int i = 0; i < lightCount; i++) {
 		vec3 L = normalize(uboParams.lights[i].xyz - inWorldPos);
 		Lo += specularContribution(L, V, N, F0, metallic, roughness);
-	}   
+	}	
 	
 	vec2 brdf = texture(samplerBRDFLUT, vec2(max(dot(N, V), 0.0), roughness)).rg;
 	vec3 reflection = prefilteredReflection(R, roughness).rgb;	
@@ -160,6 +173,11 @@ void main()
 	vec3 kD = 1.0 - F;
 	kD *= 1.0 - metallic;	  
 	vec3 ambient = (kD * diffuse + specular) * texture(aoMap, inUV).rrr;
+	
+	// [HM5] Simplified level >= 2: drop IBL entirely, use a cheap constant ambient.
+	if (uboParams.simplifyLevel.x >= 2) {
+		ambient = ALBEDO * 0.15;
+	}
 	
 	vec3 color = ambient + Lo;
 

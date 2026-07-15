@@ -15,6 +15,7 @@ layout (set = 0, binding = 0) uniform UBOScene
 	mat4 view;
 	vec4 lightPos;
 	vec4 viewPos;
+	ivec4 applyTonemap;  // keep layout consistent with mesh.frag / C++ side
 } uboScene;
 
 //UPDATE: Joint matrices are bound even for non-skinned nodes via an identity dummy buffer.

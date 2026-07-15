@@ -15,9 +15,12 @@
 用 cube map 渲染天空盒背景
 对 3D 物体做环境反射
 支持切换物体 / LOD bias / skybox 开关
+把 RGBA8 cube map 压缩成块压缩格式（BC7/ASTC/ETC2）  ← 作业核心要求
 ```
 
 HM4 最终画面：背景是横滨夜景天空盒，前景一个可切换的物体（球/茶壶/环面结/维纳斯）表面反射出环境，叠加 Blinn-Phong 光照。
+
+> 说明：原始示例的 `loadCubemap` 用 `VK_FORMAT_R8G8B8A8_UNORM`（未压缩 RGBA8）加载。作业要求改成压缩格式。本实现让 `loadCubemap` 接受压缩格式参数，经 `vkCmdBlitImage` 在 GPU 上把 RGBA8 源转成 BC7 目标，设备不支持时自动回退。
 
 # 配置与运行
 
@@ -186,6 +189,38 @@ layout: UNDEFINED -> TRANSFER_DST_OPTIMAL -> SHADER_READ_ONLY_OPTIMAL
 ```
 
 关键细节：`ktxTexture_GetImageOffset(ktxTexture, level, 0, face, &offset)` 给出每个 face/mip 在 ktx 数据里的偏移，必须用它而不是自己算，因为 KTX 的内存布局和 Vulkan 不一定一致。
+
+## 实现方法 1b：纹理压缩（BC7）— 作业核心要求
+
+作业要求把 RGBA8 的 `cubemap_yokohama_rgba.ktx` 压缩成块压缩格式。`loadCubemap` 现在两条路径：
+
+```text
+未压缩路径（format = R8G8B8A8）:
+  staging buffer -> vkCmdCopyBufferToImage -> 目标 image（格式与源一致）
+
+压缩路径（format = BC7_UNORM_BLOCK）:
+  1. 创建临时 RGBA8 cube image，上传 KTX 数据
+  2. 创建 BC7 cube image（目标）
+  3. 逐 face/mip: vkCmdBlitImage(RGBA8 -> BC7)
+     GPU 在 blit 时完成格式转换/压缩
+  4. 销毁临时 image
+```
+
+设备支持检测：
+
+```cpp
+VkFormatProperties props;
+vkGetPhysicalDeviceFormatProperties(physicalDevice, BC7, &props);
+need = SAMPLED_IMAGE | BLIT_DST | TRANSFER_DST;
+if ((props.optimalTilingFeatures & need) == need) use BC7;
+else fallback to R8G8B8A8 + 打日志
+```
+
+关键点：
+- `vkCmdBlitImage` 支持 RGBA8 → BC7 的格式转换（前提是设备对 BC7 报告 `BLIT_DST_BIT`）。NVIDIA/AMD 独显普遍支持。
+- `vkCmdCopyBufferToImage` **不能**做格式转换（源 buffer 字节流必须已是目标格式），所以压缩必须走 blit。
+- 调用点 `loadAssets()` 现传 `VK_FORMAT_BC7_UNORM_BLOCK`；设备不支持时 `loadCubemap` 内部自动回退到 RGBA8。
+- `isCompressedFormat()` 判断格式是否为块压缩（BC1-7 / ASTC / ETC2），决定走哪条路径。
 
 ## 实现方法 2：Sampler 与 View
 

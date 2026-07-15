@@ -234,3 +234,10 @@ data/textures/**
 data/README_asset_pack.md
 data/font*.*
 data/roboto*.*
+
+# Local toolchain: glslangValidator downloaded for shader compilation
+glslang/
+
+# Local scratch / debug output
+hm2_err.txt
+.asset_list.txt

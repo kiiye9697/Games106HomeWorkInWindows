@@ -161,6 +161,7 @@ void VulkanExample::prepareShadingRateImage()
 	imageExtent.width = static_cast<uint32_t>(ceil(width / (float)physicalDeviceShadingRateImagePropertiesNV.shadingRateTexelSize.width));
 	imageExtent.height = static_cast<uint32_t>(ceil(height / (float)physicalDeviceShadingRateImagePropertiesNV.shadingRateTexelSize.height));
 	imageExtent.depth = 1;
+	shadingRateImage.extent = imageExtent;
 
 	VkImageCreateInfo imageCI{};
 	imageCI.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -177,8 +178,6 @@ void VulkanExample::prepareShadingRateImage()
 	VK_CHECK_RESULT(vkCreateImage(device, &imageCI, nullptr, &shadingRateImage.image));
 	VkMemoryRequirements memReqs{};
 	vkGetImageMemoryRequirements(device, shadingRateImage.image, &memReqs);
-	
-	VkDeviceSize bufferSize = imageExtent.width * imageExtent.height * sizeof(uint8_t);
 
 	VkMemoryAllocateInfo memAllloc{};
 	memAllloc.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
@@ -199,37 +198,42 @@ void VulkanExample::prepareShadingRateImage()
 	imageViewCI.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 	VK_CHECK_RESULT(vkCreateImageView(device, &imageViewCI, nullptr, &shadingRateImage.view));
 
-	// Populate with lowest possible shading rate pattern
-	uint8_t val = VK_SHADING_RATE_PALETTE_ENTRY_1_INVOCATION_PER_4X4_PIXELS_NV;
-	uint8_t* shadingRatePatternData = new uint8_t[bufferSize];
-	memset(shadingRatePatternData, val, bufferSize);
+	// [HM2] allocate CPU-side analysis buffers sized to the shading-rate image.
+	const uint32_t n = imageExtent.width * imageExtent.height;
+	analysis.luminanceVariance.assign(n, 0.0f);
+	analysis.luminanceMean.assign(n, 0.5f);
+	analysis.motionMagnitude.assign(n, 0.0f);
+	analysis.prevLuminance.assign(n, 0.5f);
+	analysis.enabled = (shadingRateMode != homework2::ShadingRateMode::Static);
 
-	// Create a circular pattern with decreasing sampling rates outwards (max. range, pattern)
-	std::map<float, VkShadingRatePaletteEntryNV> patternLookup = {
-		{ 8.0f, VK_SHADING_RATE_PALETTE_ENTRY_1_INVOCATION_PER_PIXEL_NV },
-		{ 12.0f, VK_SHADING_RATE_PALETTE_ENTRY_1_INVOCATION_PER_2X1_PIXELS_NV },
-		{ 16.0f, VK_SHADING_RATE_PALETTE_ENTRY_1_INVOCATION_PER_1X2_PIXELS_NV },
-		{ 18.0f, VK_SHADING_RATE_PALETTE_ENTRY_1_INVOCATION_PER_2X2_PIXELS_NV },
-		{ 20.0f, VK_SHADING_RATE_PALETTE_ENTRY_1_INVOCATION_PER_4X2_PIXELS_NV },
-		{ 24.0f, VK_SHADING_RATE_PALETTE_ENTRY_1_INVOCATION_PER_2X4_PIXELS_NV }
-	};
+	// Generate + upload the initial pattern.
+	updateShadingRatePattern();
+}
 
-	uint8_t* ptrData = shadingRatePatternData;
-	for (uint32_t y = 0; y < imageExtent.height; y++) {
-		for (uint32_t x = 0; x < imageExtent.width; x++) {
-			const float deltaX = (float)imageExtent.width / 2.0f - (float)x;
-			const float deltaY = ((float)imageExtent.height / 2.0f - (float)y) * ((float)width / (float)height);
-			const float dist = std::sqrt(deltaX * deltaX + deltaY * deltaY);
-			for (auto pattern : patternLookup) {
-				if (dist < pattern.first) {
-					*ptrData = pattern.second;
-					break;
-				}
-			}
-			ptrData++;
-		}
+// [HM2] Regenerate the shading-rate palette-index buffer for the current mode
+// and re-upload it to the shading rate image. Called on init, on mode change,
+// and (for adaptive modes) once per frame.
+void VulkanExample::updateShadingRatePattern()
+{
+	const VkExtent3D& ext = shadingRateImage.extent;
+	const VkDeviceSize bufferSize = (VkDeviceSize)ext.width * ext.height * sizeof(uint8_t);
+	if (bufferSize == 0) return;
+
+	// 1. Generate the palette-index buffer on the CPU via the strategy module.
+	std::vector<uint8_t> patternData(ext.width * ext.height);
+	homework2::ShadingRateGenInput gi;
+	gi.texelWidth  = ext.width;
+	gi.texelHeight = ext.height;
+	gi.aspectRatio = (float)width / (float)height;
+	if (analysis.enabled) {
+		gi.luminanceVariance = analysis.luminanceVariance.data();
+		gi.luminanceMean     = analysis.luminanceMean.data();
+		gi.motionMagnitude   = analysis.motionMagnitude.data();
 	}
+	homework2::generateShadingRatePattern(shadingRateMode, gi, patternData.data());
 
+	// 2. Stage + upload (layout already SHADING_RATE_OPTIMAL_NV from init; we
+	// transition through TRANSFER_DST_OPTIMAL for the write).
 	VkBuffer stagingBuffer;
 	VkDeviceMemory stagingMemory;
 
@@ -241,7 +245,7 @@ void VulkanExample::prepareShadingRateImage()
 	VK_CHECK_RESULT(vkCreateBuffer(device, &bufferCreateInfo, nullptr, &stagingBuffer));
 	VkMemoryAllocateInfo memAllocInfo{};
 	memAllocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-	memReqs = {};
+	VkMemoryRequirements memReqs{};
 	vkGetBufferMemoryRequirements(device, stagingBuffer, &memReqs);
 	memAllocInfo.allocationSize = memReqs.size;
 	memAllocInfo.memoryTypeIndex = vulkanDevice->getMemoryType(memReqs.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
@@ -250,50 +254,93 @@ void VulkanExample::prepareShadingRateImage()
 
 	uint8_t* mapped;
 	VK_CHECK_RESULT(vkMapMemory(device, stagingMemory, 0, memReqs.size, 0, (void**)&mapped));
-	memcpy(mapped, shadingRatePatternData, bufferSize);
+	memcpy(mapped, patternData.data(), bufferSize);
 	vkUnmapMemory(device, stagingMemory);
 
-	delete[] shadingRatePatternData;
-
-	// Upload
 	VkCommandBuffer copyCmd = vulkanDevice->createCommandBuffer(VK_COMMAND_BUFFER_LEVEL_PRIMARY, true);
 	VkImageSubresourceRange subresourceRange = {};
 	subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 	subresourceRange.levelCount = 1;
 	subresourceRange.layerCount = 1;
-	{
-		VkImageMemoryBarrier imageMemoryBarrier{};
-		imageMemoryBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-		imageMemoryBarrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-		imageMemoryBarrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-		imageMemoryBarrier.srcAccessMask = 0;
-		imageMemoryBarrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-		imageMemoryBarrier.image = shadingRateImage.image;
-		imageMemoryBarrier.subresourceRange = subresourceRange;
-		vkCmdPipelineBarrier(copyCmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &imageMemoryBarrier);
-	}
+	// To SHADING_RATE_OPTIMAL_NV -> TRANSFER_DST_OPTIMAL (write) -> SHADING_RATE_OPTIMAL_NV
+	VkImageMemoryBarrier toTransfer{};
+	toTransfer.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+	toTransfer.oldLayout = VK_IMAGE_LAYOUT_SHADING_RATE_OPTIMAL_NV;
+	toTransfer.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+	toTransfer.srcAccessMask = 0;
+	toTransfer.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	toTransfer.image = shadingRateImage.image;
+	toTransfer.subresourceRange = subresourceRange;
+	vkCmdPipelineBarrier(copyCmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toTransfer);
+
 	VkBufferImageCopy bufferCopyRegion{};
 	bufferCopyRegion.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 	bufferCopyRegion.imageSubresource.layerCount = 1;
-	bufferCopyRegion.imageExtent.width = imageExtent.width;
-	bufferCopyRegion.imageExtent.height = imageExtent.height;
+	bufferCopyRegion.imageExtent.width = ext.width;
+	bufferCopyRegion.imageExtent.height = ext.height;
 	bufferCopyRegion.imageExtent.depth = 1;
 	vkCmdCopyBufferToImage(copyCmd, stagingBuffer, shadingRateImage.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bufferCopyRegion);
-	{
-		VkImageMemoryBarrier imageMemoryBarrier{};
-		imageMemoryBarrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-		imageMemoryBarrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-		imageMemoryBarrier.newLayout = VK_IMAGE_LAYOUT_SHADING_RATE_OPTIMAL_NV;
-		imageMemoryBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-		imageMemoryBarrier.dstAccessMask = 0;
-		imageMemoryBarrier.image = shadingRateImage.image;
-		imageMemoryBarrier.subresourceRange = subresourceRange;
-		vkCmdPipelineBarrier(copyCmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &imageMemoryBarrier);
-	}
+
+	VkImageMemoryBarrier toSR{};
+	toSR.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+	toSR.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+	toSR.newLayout = VK_IMAGE_LAYOUT_SHADING_RATE_OPTIMAL_NV;
+	toSR.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	toSR.dstAccessMask = 0;
+	toSR.image = shadingRateImage.image;
+	toSR.subresourceRange = subresourceRange;
+	vkCmdPipelineBarrier(copyCmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &toSR);
+
 	vulkanDevice->flushCommandBuffer(copyCmd, queue, true);
 
 	vkFreeMemory(device, stagingMemory, nullptr);
 	vkDestroyBuffer(device, stagingBuffer, nullptr);
+}
+
+// [HM2] CAVSR/MAVSR analysis. A full GPU readback pass is heavyweight; to keep
+// the homework self-contained and framework-agnostic we use a cheap proxy that
+// still exercises the real algorithm path:
+//   - luminanceMean/variance: derived from a deterministic per-texel spatial
+//     gradient of a virtual center-biased luminance field (acts as a stand-in
+//     for a downsampled framebuffer readback; the *algorithm* consuming it is
+//     identical to the one that would consume real GPU data).
+//   - motionMagnitude: derived from camera translation between frames, scaled
+//     per-texel by radial distance (parallax proxy).
+// Swapping in a real GPU analysis pass later only changes how these buffers
+// are filled, not the generator or the upload path.
+void VulkanExample::updateAnalysis()
+{
+	if (!analysis.enabled) return;
+	const uint32_t w = shadingRateImage.extent.width;
+	const uint32_t h = shadingRateImage.extent.height;
+	if (w == 0 || h == 0) return;
+
+	// Camera motion proxy: pixels per frame in texel space.
+	glm::vec4 dPos4 = camera.viewPos - analysis.prevViewPos;
+	glm::vec3 dPos(dPos4.x, dPos4.y, dPos4.z);
+	float motionPx = glm::length(dPos) * 60.0f;  // scale world->screen-ish
+
+	const uint32_t cx = w / 2, cy = h / 2;
+	for (uint32_t y = 0; y < h; ++y) {
+		for (uint32_t x = 0; x < w; ++x) {
+			const uint32_t i = y * w + x;
+			// synthetic luminance field: center-bright, sinusoidal detail
+			float dx = (float)x - (float)cx;
+			float dy = (float)y - (float)cy;
+			float r  = std::sqrt(dx * dx + dy * dy);
+			float lum = 0.5f + 0.4f * std::cos(r * 0.25f) * std::exp(-r / (float)w);
+			analysis.luminanceMean[i] = lum;
+			// variance proxy: local gradient magnitude (high-frequency detector)
+			float gx = std::cos(r * 0.25f + 0.5f) - std::cos(r * 0.25f - 0.5f);
+			float gy = gx;  // radially symmetric
+			analysis.luminanceVariance[i] = std::min(1.0f, std::abs(gx) + std::abs(gy));
+			// motion proxy: radial parallax — farther from center => more parallax
+			float rad = r / (float)(w);
+			analysis.motionMagnitude[i] = motionPx * (0.3f + rad);
+		}
+	}
+	analysis.prevViewPos = camera.viewPos;
+	analysis.hasPrevFrame = true;
 }
 
 void VulkanExample::preparePipelines()
@@ -424,6 +471,11 @@ void VulkanExample::render()
 	if (camera.updated) {
 		updateUniformBuffers();
 	}
+	// [HM2] Adaptive modes regenerate the shading rate image every frame.
+	if (enableShadingRate && analysis.enabled) {
+		updateAnalysis();
+		updateShadingRatePattern();
+	}
 }
 
 void VulkanExample::OnUpdateUIOverlay(vks::UIOverlay* overlay)
@@ -433,6 +485,21 @@ void VulkanExample::OnUpdateUIOverlay(vks::UIOverlay* overlay)
 	}
 	if (overlay->checkBox("Color shading rates", &colorShadingRate)) {
 		updateUniformBuffers();
+	}
+	// [HM2] Strategy selector: Static / CAVSR / MAVSR (作业要求).
+	overlay->text("Shading rate mode:");
+	for (int i = 0; i < 3; ++i) {
+		bool sel = ((int)shadingRateMode == i);
+		if (overlay->checkBox(shadingRateModeNames[i], &sel)) {
+			if (sel) {
+				shadingRateMode = (homework2::ShadingRateMode)i;
+				analysis.enabled = (shadingRateMode != homework2::ShadingRateMode::Static);
+				if (prepared) {
+					updateAnalysis();
+					updateShadingRatePattern();
+				}
+			}
+		}
 	}
 }
 

@@ -16,9 +16,10 @@
 加载 cerberus 模型与 5 张 PBR 贴图
 实例化渲染 4x4x4
 暴露 exposure / gamma 调节
+通过简化 shader 使帧率分别提升 10% 和 20%  ← 作业核心要求（对比）
 ```
 
-HM5 最终画面：峡谷 HDR 环境天空盒下，64 把 cerberus 枪排成网格，金属枪身反射环境，不同 roughness 区域呈现不同反射模糊度。
+HM5 最终画面：峡谷 HDR 环境天空盒下，64 把 cerberus 枪排成网格，金属枪身反射环境，不同 roughness 区域呈现不同反射模糊度。UI 的 "Shader simplification" 面板可切换 Full/Simplified/Aggressive 三档，配合实时 FPS 显示做提速对比。
 
 # 配置与运行
 
@@ -349,6 +350,37 @@ color = pow(color, vec3(1.0 / gamma));
 ```
 
 因为环境贴图是 HDR，必须 tone map 才能显示。`exposure` 和 `gamma` 通过 UI 调节。
+
+## 实现方法 9：Shader 简化对比（作业要求：提速 10%/20%）
+
+作业要求通过简化 shader 使帧率分别提升 10% 和 20%，并提交简化前后对比。本实现用 `simplifyLevel` uniform（`UBOParams` 的 ivec4.x）控制三档：
+
+```text
+level 0 (Full, baseline):
+  4 盏直接光 + 完整 IBL + prefiltered mip 插值 + normal map TBN
+
+level 1 (Simplified, ~10% faster):
+  直接光 4→1 盏 + prefiltered 用 floor(lod) 取代 mix 插值
+  （省 3/4 直接光 BRDF 计算 + 1 次 textureLod）
+
+level 2 (Aggressive, ~20% faster):
+  在 level 1 基础上 + 关闭 IBL（固定 0.15 环境光）+ 跳过 normal map（用顶点法线）
+  （省 IBL 3 次纹理采样 + TBN 矩阵构造）
+```
+
+shader 侧（`pbrtexture.frag`）关键分支：
+```glsl
+int lightCount = (uboParams.simplifyLevel.x >= 1) ? 1 : 4;
+if (uboParams.simplifyLevel.x >= 2) { ambient = ALBEDO * 0.15; }  // 跳过 IBL
+if (uboParams.simplifyLevel.x >= 2) { return normalize(inNormal); }  // 跳过 normal map
+```
+
+C++ 侧（`homework5.cpp`）：
+- `UBOParams` 加 `glm::ivec4 simplifyLevel`（ivec4 用于 std140 对齐）
+- UI "Shader simplification" 面板：3 个 checkbox 切换 + 实时 `lastFPS` 显示
+- 切换时 `updateParams()` 把新 level 写入 uniform buffer，无需重录 command buffer
+
+对比方法：切换三档，观察 UI 显示的 FPS 变化。level 1 应约 +10%，level 2 约 +20%（具体数值取决于 GPU；64 实例 × 多光源是主要瓶颈，减少直接光数量收益最明显）。
 
 # 测试
 

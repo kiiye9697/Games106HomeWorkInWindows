@@ -92,6 +92,30 @@ public:
 		}
 	}
 
+	// [HM4] Query whether the device supports a compressed format for cube-map
+	// usage (sampled image + transfer dst for blit-based conversion). Returns
+	// the supported format if usable, else VK_FORMAT_UNDEFINED.
+	VkFormat pickSupportedCompressedFormat(VkFormat requested)
+	{
+		VkFormatProperties props{};
+		vkGetPhysicalDeviceFormatProperties(physicalDevice, requested, &props);
+		// Need optimalTilingFeatures: SAMPLED_IMAGE + TRANSFER_DST (for blit) + BLIT_DST
+		VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+			VK_FORMAT_FEATURE_BLIT_DST_BIT |
+			VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+		if ((props.optimalTilingFeatures & need) == need) return requested;
+		return VK_FORMAT_UNDEFINED;
+	}
+
+	// [HM4] Helper: is the given format a block-compressed format?
+	bool isCompressedFormat(VkFormat f)
+	{
+		return (f >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && f <= VK_FORMAT_BC7_SRGB_BLOCK) ||
+		       (f >= VK_FORMAT_BC1_RGBA_UNORM_BLOCK && f <= VK_FORMAT_BC3_SRGB_BLOCK) ||
+		       (f >= VK_FORMAT_ASTC_4x4_UNORM_BLOCK && f <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK) ||
+		       (f >= VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK && f <= VK_FORMAT_EAC_R11G11_SNORM_BLOCK);
+	}
+
 	void loadCubemap(std::string filename, VkFormat format, bool forceLinearTiling)
 	{
 		ktxResult result;
@@ -157,9 +181,26 @@ public:
 		vkUnmapMemory(device, stagingMemory);
 
 		// Create optimal tiled target image
+		// [HM4] If a compressed format was requested, verify device support and
+		// decide whether we can blit-convert from the RGBA8 source KTX.
+		VkFormat targetFormat = format;
+		VkFormat srcFormat = VK_FORMAT_R8G8B8A8_UNORM;  // the yokohama cube is RGBA8
+		bool useCompressed = false;
+		if (isCompressedFormat(format)) {
+			VkFormat supported = pickSupportedCompressedFormat(format);
+			if (supported != VK_FORMAT_UNDEFINED) {
+				targetFormat = supported;
+				useCompressed = true;
+			} else {
+				// Device lacks BC7 support (or blit-dst for it); fall back to RGBA8.
+				targetFormat = srcFormat;
+				std::cerr << "[HM4] Compressed format not fully supported, falling back to R8G8B8A8_UNORM" << std::endl;
+			}
+		}
+
 		VkImageCreateInfo imageCreateInfo = vks::initializers::imageCreateInfo();
 		imageCreateInfo.imageType = VK_IMAGE_TYPE_2D;
-		imageCreateInfo.format = format;
+		imageCreateInfo.format = targetFormat;
 		imageCreateInfo.mipLevels = cubeMap.mipLevels;
 		imageCreateInfo.samples = VK_SAMPLE_COUNT_1_BIT;
 		imageCreateInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
@@ -167,6 +208,10 @@ public:
 		imageCreateInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 		imageCreateInfo.extent = { cubeMap.width, cubeMap.height, 1 };
 		imageCreateInfo.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+		if (useCompressed) {
+			// compressed target needs BLIT_DST so we can convert from RGBA8 source
+			imageCreateInfo.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+		}
 		// Cube faces count as array layers in Vulkan
 		imageCreateInfo.arrayLayers = 6;
 		// This flag is required for cube map images
@@ -210,40 +255,109 @@ public:
 		}
 
 		// Image barrier for optimal image (target)
-		// Set initial layout for all array layers (faces) of the optimal (target) tiled texture
 		VkImageSubresourceRange subresourceRange = {};
 		subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 		subresourceRange.baseMipLevel = 0;
 		subresourceRange.levelCount = cubeMap.mipLevels;
 		subresourceRange.layerCount = 6;
 
-		vks::tools::setImageLayout(
-			copyCmd,
-			cubeMap.image,
-			VK_IMAGE_LAYOUT_UNDEFINED,
-			VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-			subresourceRange);
+		if (!useCompressed) {
+			// [Original path] direct buffer -> image copy (formats match).
+			vks::tools::setImageLayout(
+				copyCmd,
+				cubeMap.image,
+				VK_IMAGE_LAYOUT_UNDEFINED,
+				VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+				subresourceRange);
 
-		// Copy the cube map faces from the staging buffer to the optimal tiled image
-		vkCmdCopyBufferToImage(
-			copyCmd,
-			stagingBuffer,
-			cubeMap.image,
-			VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-			static_cast<uint32_t>(bufferCopyRegions.size()),
-			bufferCopyRegions.data()
-			);
+			vkCmdCopyBufferToImage(
+				copyCmd,
+				stagingBuffer,
+				cubeMap.image,
+				VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+				static_cast<uint32_t>(bufferCopyRegions.size()),
+				bufferCopyRegions.data()
+				);
 
-		// Change texture image layout to shader read after all faces have been copied
-		cubeMap.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-		vks::tools::setImageLayout(
-			copyCmd,
-			cubeMap.image,
-			VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-			cubeMap.imageLayout,
-			subresourceRange);
+			cubeMap.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+			vks::tools::setImageLayout(
+				copyCmd,
+				cubeMap.image,
+				VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+				cubeMap.imageLayout,
+				subresourceRange);
 
-		vulkanDevice->flushCommandBuffer(copyCmd, queue, true);
+			vulkanDevice->flushCommandBuffer(copyCmd, queue, true);
+		} else {
+			// [HM4] Compressed path: stage RGBA8 into a temporary uncompressed cube
+			// image, then vkCmdBlitImage each face/mip into the compressed target.
+			// vkCmdBlitImage performs the format conversion on the GPU when the
+			// destination is a block-compressed format and BLIT_DST is supported.
+			VkImage tempImage = VK_NULL_HANDLE;
+			VkDeviceMemory tempMem = VK_NULL_HANDLE;
+			VkImageCreateInfo tempCI = imageCreateInfo;
+			tempCI.format = srcFormat;
+			tempCI.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+			VK_CHECK_RESULT(vkCreateImage(device, &tempCI, nullptr, &tempImage));
+			VkMemoryRequirements tempReqs{};
+			vkGetImageMemoryRequirements(device, tempImage, &tempReqs);
+			VkMemoryAllocateInfo tempAlloc = memAllocInfo;
+			tempAlloc.allocationSize = tempReqs.size;
+			tempAlloc.memoryTypeIndex = vulkanDevice->getMemoryType(tempReqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+			VK_CHECK_RESULT(vkAllocateMemory(device, &tempAlloc, nullptr, &tempMem));
+			VK_CHECK_RESULT(vkBindImageMemory(device, tempImage, tempMem, 0));
+
+			// 1. upload RGBA8 KTX data into tempImage
+			vks::tools::setImageLayout(copyCmd, tempImage, VK_IMAGE_LAYOUT_UNDEFINED,
+				VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, subresourceRange);
+			vkCmdCopyBufferToImage(copyCmd, stagingBuffer, tempImage,
+				VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+				static_cast<uint32_t>(bufferCopyRegions.size()), bufferCopyRegions.data());
+			vks::tools::setImageLayout(copyCmd, tempImage,
+				VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+				VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, subresourceRange);
+
+			// 2. transition compressed target to TRANSFER_DST
+			vks::tools::setImageLayout(copyCmd, cubeMap.image,
+				VK_IMAGE_LAYOUT_UNDEFINED,
+				VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, subresourceRange);
+
+			// 3. blit each face/mip: RGBA8 -> compressed (GPU-side compression)
+			VkImageSubresourceLayers srcLayers{};
+			srcLayers.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+			VkImageSubresourceLayers dstLayers{};
+			dstLayers.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+			for (uint32_t face = 0; face < 6; ++face) {
+				for (uint32_t level = 0; level < cubeMap.mipLevels; ++level) {
+					uint32_t w = cubeMap.width >> level;
+					uint32_t h = cubeMap.height >> level;
+					srcLayers.mipLevel = level; srcLayers.baseArrayLayer = face; srcLayers.layerCount = 1;
+					dstLayers.mipLevel = level; dstLayers.baseArrayLayer = face; dstLayers.layerCount = 1;
+					VkImageBlit blit{};
+					blit.srcSubresource = srcLayers;
+					blit.dstSubresource = dstLayers;
+					blit.srcOffsets[0] = { 0, 0, 0 };
+					blit.srcOffsets[1] = { (int32_t)w, (int32_t)h, 1 };
+					blit.dstOffsets[0] = { 0, 0, 0 };
+					blit.dstOffsets[1] = { (int32_t)w, (int32_t)h, 1 };
+					vkCmdBlitImage(copyCmd,
+						tempImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+						cubeMap.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+						1, &blit, VK_FILTER_LINEAR);
+				}
+			}
+			cubeMap.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+			vks::tools::setImageLayout(copyCmd, cubeMap.image,
+				VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+				cubeMap.imageLayout, subresourceRange);
+
+			vulkanDevice->flushCommandBuffer(copyCmd, queue, true);
+
+			vkFreeMemory(device, tempMem, nullptr);
+			vkDestroyImage(device, tempImage, nullptr);
+			// re-create a command buffer for the remaining sampler/view work below
+			copyCmd = vulkanDevice->createCommandBuffer(VK_COMMAND_BUFFER_LEVEL_PRIMARY, true);
+		}
 
 		// Create sampler
 		VkSamplerCreateInfo sampler = vks::initializers::samplerCreateInfo();
@@ -270,7 +384,7 @@ public:
 		VkImageViewCreateInfo view = vks::initializers::imageViewCreateInfo();
 		// Cube map view type
 		view.viewType = VK_IMAGE_VIEW_TYPE_CUBE;
-		view.format = format;
+		view.format = targetFormat;
 		view.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
 		// 6 array layers (faces)
 		view.subresourceRange.layerCount = 6;
@@ -352,7 +466,11 @@ public:
 		}
 		// Cubemap texture
 		const bool forceLinearTiling = false;
-		loadCubemap(getAssetPath() + "textures/cubemap_yokohama_rgba.ktx", VK_FORMAT_R8G8B8A8_UNORM, forceLinearTiling);
+		// [HM4] Homework requirement: compress the RGBA8 cube map into a block-
+		// compressed format (BC7). loadCubemap queries device support and blit-
+		// converts the RGBA8 KTX into a BC7 cube image on the GPU. Falls back to
+		// R8G8B8A8_UNORM if the device lacks BC7 blit-dst support.
+		loadCubemap(getAssetPath() + "textures/cubemap_yokohama_rgba.ktx", VK_FORMAT_BC7_UNORM_BLOCK, forceLinearTiling);
 	}
 
 	void setupDescriptorPool()

@@ -6,6 +6,7 @@ layout (set = 0, binding = 0) uniform UBOScene
 	mat4 view;
 	vec4 lightPos;
 	vec4 viewPos;
+	ivec4 applyTonemap;  // [HM1] x=1 => in-shader ACES (base); x=0 => HDR for separate pass
 } uboScene;
 
 //UPDATE: Per-material glTF PBR texture set.
@@ -100,7 +101,7 @@ void main()
 	vec3 H = normalize(V + L);
 	float distance = length(uboScene.lightPos.xyz - inWorldPos);
 	float attenuation = 1.0 / max(distance * distance, 0.01);
-	vec3 radiance = vec3(35.0) * attenuation;
+	vec3 radiance = vec3(120.0) * attenuation;
 
 	float NoV = clamp(dot(N, V), 0.0, 1.0);
 	float NoL = clamp(dot(N, L), 0.0, 1.0);
@@ -116,8 +117,12 @@ void main()
 
 	vec3 color = (diffuse + specular) * radiance * NoL;
 	color += baseColor.rgb * 0.04 * ao + emissive;
-	color = tonemapACES(color);
-	color = pow(color, vec3(1.0 / 2.2));
+	// [HM1] In-shader tonemap only when base mode is active. When a separate
+	// post-process pass is used, this shader outputs HDR (linear) for the pass.
+	if (uboScene.applyTonemap.x == 1) {
+		color = tonemapACES(color);
+		color = pow(color, vec3(1.0 / 2.2));
+	}
 
 	outFragColor = vec4(color, baseColor.a);
 }

@@ -123,7 +123,10 @@ if(RESOURCE_INSTALL_DIR)
 	add_definitions(-DVK_EXAMPLE_DATA_DIR=\"${RESOURCE_INSTALL_DIR}/\")
 	install(DIRECTORY data/ DESTINATION ${RESOURCE_INSTALL_DIR}/)
 else()
-	add_definitions(-DVK_EXAMPLE_DATA_DIR=\"${CMAKE_SOURCE_DIR}/data/\")
+	# NOTE: Do NOT bake CMAKE_SOURCE_DIR/data/ into the binary.
+	# getAssetPath() now resolves data/ at runtime relative to the executable,
+	# so the binaries are relocatable. The env var VK_EXAMPLE_DATA_DIR can still
+	# override the lookup at runtime if needed.
 endif()
 
 # Compiler specific stuff
